@@ -1,10 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "article-downloader"
+name = "bib-downloader"
 version = "0.1.0"
-description = "Add your description here"
+description = "BibTeX 기반 Open Access PDF 다운로더 - Unpaywall API를 사용하여 논문 PDF를 자동으로 다운로드합니다."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "bibtexparser>=1.4.1",
     "requests>=2.32.3",
+    "rich>=13.0.0",
 ]
+
+[tool.setuptools]
+py-modules = ["downloader"]
+
+[project.scripts]
+bib-dl = "downloader:main"

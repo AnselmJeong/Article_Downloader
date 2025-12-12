@@ -15,6 +15,9 @@ from urllib.parse import quote
 
 import bibtexparser
 import requests
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
+from rich.table import Table
 
 UNPAYWALL_EMAIL = "anselmjeong@gmail.com"
 UNPAYWALL_API_BASE = "https://api.unpaywall.org/v2"
@@ -536,11 +539,13 @@ def run(
     except Exception:
         pass
 
+    console = Console()
+
     if not os.path.exists(bib_path):
-        print(f"[오류] 입력 파일이 존재하지 않습니다: {bib_path}", flush=True)
+        console.print(f"[red][오류][/red] 입력 파일이 존재하지 않습니다: {bib_path}")
         return 2
     if not bib_path.lower().endswith(".bib"):
-        print(f"[오류] .bib 파일만 지원합니다: {bib_path}", flush=True)
+        console.print(f"[red][오류][/red] .bib 파일만 지원합니다: {bib_path}")
         return 2
 
     entries = parse_bibtex_file(bib_path)
@@ -549,122 +554,131 @@ def run(
     skipped: list[SkippedItem] = []
     success = 0
 
-    print(
-        f"[시작] entries={total}, dry_run={dry_run}, output_dir={output_dir}, report={report_file}, min_pubyear={min_pubyear}",
-        flush=True,
+    console.print(
+        f"[cyan][시작][/cyan] entries={total}, dry_run={dry_run}, output_dir={output_dir}, report={report_file}, min_pubyear={min_pubyear}"
     )
 
     os.makedirs(output_dir, exist_ok=True)
     with requests.Session() as session:
         crossref_cache: dict[str, str | None] = {}
-        for idx, e in enumerate(entries, start=1):
-            # Always show periodic progress so the user can tell it's working.
-            if idx == 1 or (DEFAULT_PROGRESS_EVERY > 0 and idx % DEFAULT_PROGRESS_EVERY == 0):
-                print(f"[진행] {idx}/{total}", flush=True)
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("[cyan]처리 중...", total=total)
+            for idx, e in enumerate(entries, start=1):
+                # Min pubyear filter (year missing/unparseable -> NOT filtered)
+                y_int = _parse_year_int(e.year)
+                if y_int is not None and y_int < min_pubyear:
+                    skipped.append(
+                        SkippedItem(
+                            title=e.title,
+                            authors=e.authors,
+                            year=e.year,
+                            doi=e.doi,
+                            reason=f"Filtered out: year {y_int} < min_pubyear {min_pubyear}",
+                        )
+                    )
+                    if verbose:
+                        print(f"[SKIP] {e.year} < {min_pubyear}: {e.title}", flush=True)
+                    progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
+                    continue
 
-            # Min pubyear filter (year missing/unparseable -> NOT filtered)
-            y_int = _parse_year_int(e.year)
-            if y_int is not None and y_int < min_pubyear:
-                skipped.append(
-                    SkippedItem(
+                doi = e.doi
+                if not doi:
+                    if verbose:
+                        print(f"[Crossref] DOI 없음 → 제목으로 탐색: {e.title}", flush=True)
+                    doi, cr_err = lookup_doi_via_crossref(
+                        session,
                         title=e.title,
                         authors=e.authors,
                         year=e.year,
-                        doi=e.doi,
-                        reason=f"Filtered out: year {y_int} < min_pubyear {min_pubyear}",
+                        cache=crossref_cache,
+                        verbose=verbose,
                     )
-                )
-                if verbose:
-                    print(f"[SKIP] {e.year} < {min_pubyear}: {e.title}", flush=True)
-                continue
+                    if not doi:
+                        failures.append(
+                            FailedItem(
+                                title=e.title,
+                                authors=e.authors,
+                                year=e.year,
+                                doi=None,
+                                reason=f"No DOI in BibTeX and Crossref lookup failed: {cr_err or 'Unknown'}",
+                            )
+                        )
+                        progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
+                        continue
 
-            doi = e.doi
-            if not doi:
                 if verbose:
-                    print(f"[Crossref] DOI 없음 → 제목으로 탐색: {e.title}", flush=True)
-                doi, cr_err = lookup_doi_via_crossref(
-                    session,
-                    title=e.title,
-                    authors=e.authors,
-                    year=e.year,
-                    cache=crossref_cache,
-                    verbose=verbose,
-                )
-                if not doi:
+                    print(f"[Unpaywall] 조회: {doi}", flush=True)
+                data, err = query_unpaywall(session, doi, verbose=verbose)
+                if data is None:
                     failures.append(
                         FailedItem(
                             title=e.title,
                             authors=e.authors,
                             year=e.year,
-                            doi=None,
-                            reason=f"No DOI in BibTeX and Crossref lookup failed: {cr_err or 'Unknown'}",
+                            doi=doi,
+                            reason=f"Unpaywall API failed after retries: {err or 'Unknown error'}",
                         )
                     )
+                    progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
                     continue
 
-            if verbose:
-                print(f"[Unpaywall] 조회: {doi}", flush=True)
-            data, err = query_unpaywall(session, doi, verbose=verbose)
-            if data is None:
-                failures.append(
-                    FailedItem(
-                        title=e.title,
-                        authors=e.authors,
-                        year=e.year,
-                        doi=doi,
-                        reason=f"Unpaywall API failed after retries: {err or 'Unknown error'}",
+                pdf_urls = _pick_pdf_urls(data)
+                if not pdf_urls:
+                    failures.append(
+                        FailedItem(
+                            title=e.title,
+                            authors=e.authors,
+                            year=e.year,
+                            doi=doi,
+                            reason="No OA PDF URL available in Unpaywall response.",
+                            candidate_pdf_urls=[],
+                            unpaywall_json=data,
+                        )
                     )
-                )
-                continue
+                    progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
+                    continue
 
-            pdf_urls = _pick_pdf_urls(data)
-            if not pdf_urls:
-                failures.append(
-                    FailedItem(
-                        title=e.title,
-                        authors=e.authors,
-                        year=e.year,
-                        doi=doi,
-                        reason="No OA PDF URL available in Unpaywall response.",
-                        candidate_pdf_urls=[],
-                        unpaywall_json=data,
-                    )
-                )
-                continue
+                if dry_run:
+                    # In dry-run, treat OA-available as success (no download performed).
+                    success += 1
+                    if verbose:
+                        print(f"[DRY-RUN] OA PDF 후보 {len(pdf_urls)}개 발견: {doi}", flush=True)
+                    progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
+                    continue
 
-            if dry_run:
-                # In dry-run, treat OA-available as success (no download performed).
-                success += 1
-                if verbose:
-                    print(f"[DRY-RUN] OA PDF 후보 {len(pdf_urls)}개 발견: {doi}", flush=True)
-                continue
+                filename = build_pdf_filename(e.year, e.authors, e.title)
+                save_path = os.path.join(output_dir, filename)
 
-            filename = build_pdf_filename(e.year, e.authors, e.title)
-            save_path = os.path.join(output_dir, filename)
+                ok = False
+                dl_err: str | None = None
+                for u in pdf_urls:
+                    if verbose:
+                        print(f"[다운로드] 시도: {u}", flush=True)
+                    ok, dl_err = download_pdf(session, u, save_path, verbose=verbose)
+                    if ok:
+                        break
 
-            ok = False
-            dl_err: str | None = None
-            for u in pdf_urls:
-                if verbose:
-                    print(f"[다운로드] 시도: {u}", flush=True)
-                ok, dl_err = download_pdf(session, u, save_path, verbose=verbose)
                 if ok:
-                    break
-
-            if ok:
-                success += 1
-            else:
-                failures.append(
-                    FailedItem(
-                        title=e.title,
-                        authors=e.authors,
-                        year=e.year,
-                        doi=doi,
-                        reason=f"PDF download failed or not a PDF: {dl_err or 'Unknown'}",
-                        candidate_pdf_urls=pdf_urls,
-                        unpaywall_json=data,
+                    success += 1
+                else:
+                    failures.append(
+                        FailedItem(
+                            title=e.title,
+                            authors=e.authors,
+                            year=e.year,
+                            doi=doi,
+                            reason=f"PDF download failed or not a PDF: {dl_err or 'Unknown'}",
+                            candidate_pdf_urls=pdf_urls,
+                            unpaywall_json=data,
+                        )
                     )
-                )
+                progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
 
     render_failure_report_html(
         failures,
@@ -677,28 +691,99 @@ def run(
         min_pubyear=min_pubyear,
     )
 
-    print(f"[완료] total={total}, success={success}, failed={len(failures)}", flush=True)
-    print(f"[리포트] {os.path.abspath(report_file)}", flush=True)
+    # 최종 요약 테이블
+    table = Table(title="[bold green]다운로드 완료", show_header=True, header_style="bold magenta")
+    table.add_column("항목", style="cyan", no_wrap=True)
+    table.add_column("개수", style="yellow", justify="right")
+    table.add_column("비율", style="green", justify="right")
+    
+    table.add_row("전체", str(total), "100.0%")
+    table.add_row("[green]성공", str(success), f"{success/total*100:.1f}%" if total > 0 else "0.0%")
+    table.add_row("[red]실패", str(len(failures)), f"{len(failures)/total*100:.1f}%" if total > 0 else "0.0%")
+    table.add_row("[yellow]스킵", str(len(skipped)), f"{len(skipped)/total*100:.1f}%" if total > 0 else "0.0%")
+    
+    console.print()
+    console.print(table)
+    console.print(f"[cyan][리포트][/cyan] {os.path.abspath(report_file)}")
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    description = """BibTeX(.bib) 파일에서 DOI를 추출하여 Unpaywall API를 통해 Open Access PDF를 자동으로 다운로드합니다.
+
+이 도구는 다음과 같은 기능을 제공합니다:
+  • BibTeX 파일에서 DOI 자동 추출
+  • DOI가 없는 경우 Crossref API를 통한 제목 기반 DOI 탐색
+  • Unpaywall API를 통한 Open Access PDF URL 조회
+  • PDF 자동 다운로드 및 파일명 정리
+  • 실패한 항목에 대한 상세 HTML 리포트 생성
+
+출력 파일명 형식: {연도}_{첫저자성}_{제목}.pdf
+"""
+    
+    epilog = """사용 예시:
+
+  # 기본 사용 (2010년 이후 논문만 다운로드)
+  bib-dl library.bib
+
+  # 특정 연도 이후 논문만 다운로드
+  bib-dl library.bib --min-pubyear 2015
+
+  # 출력 폴더와 리포트 파일명 지정
+  bib-dl library.bib --output ./pdfs --report failed.html
+
+  # 상세 로그 출력
+  bib-dl library.bib --verbose
+
+  # 다운로드 없이 OA 가능 여부만 확인 (dry-run)
+  bib-dl library.bib --dry-run
+
+  # 모든 옵션 조합
+  bib-dl library.bib --output ./articles --min-pubyear 2018 --verbose --dry-run
+"""
+    
     p = argparse.ArgumentParser(
-        description="BibTeX(.bib)에서 DOI를 추출해 Unpaywall OA PDF를 다운로드하고 실패 리포트를 생성합니다."
+        description=description,
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("bibfile", help="입력 BibTeX 파일 경로 (.bib)")
-    p.add_argument("--output", default=DEFAULT_OUTPUT_DIR, help="PDF 저장 폴더 (기본: ./article_downloaded/)")
     p.add_argument(
-        "--report", default=DEFAULT_REPORT_FILE, help="실패 HTML 리포트 파일명 (기본: download_failed_report.html)"
+        "bibfile",
+        help="입력 BibTeX 파일 경로 (.bib 확장자 필요)",
+        metavar="BIBFILE",
+    )
+    p.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT_DIR,
+        metavar="DIR",
+        help=f"PDF 저장 폴더 경로 (기본값: {DEFAULT_OUTPUT_DIR})",
+    )
+    p.add_argument(
+        "--report",
+        default=DEFAULT_REPORT_FILE,
+        metavar="FILE",
+        help=f"실패 항목 HTML 리포트 파일명 (기본값: {DEFAULT_REPORT_FILE})",
     )
     p.add_argument(
         "--min-pubyear",
         type=int,
         default=DEFAULT_MIN_PUBYEAR,
-        help=f"이 연도(포함) 이후 출판 논문만 다운로드 (기본: {DEFAULT_MIN_PUBYEAR}). 연도 미상은 필터 예외로 처리.",
+        metavar="YEAR",
+        help=(
+            f"이 연도(포함) 이후 출판된 논문만 다운로드합니다 (기본값: {DEFAULT_MIN_PUBYEAR}). "
+            "연도가 비어있거나 파싱 불가능한 경우 필터 예외로 처리되어 다운로드를 시도합니다."
+        ),
     )
-    p.add_argument("--verbose", action="store_true", help="상세 로그 출력")
-    p.add_argument("--dry-run", action="store_true", help="다운로드 없이 OA 가능 여부만 확인하고 리포트 생성")
+    p.add_argument(
+        "--verbose",
+        action="store_true",
+        help="상세한 로그를 출력합니다. Crossref DOI 탐색, Unpaywall 조회, 다운로드 시도 등의 과정을 모두 표시합니다.",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="실제로 PDF를 다운로드하지 않고, Open Access PDF가 사용 가능한지만 확인합니다. 리포트는 정상적으로 생성됩니다.",
+    )
     return p
 
 
