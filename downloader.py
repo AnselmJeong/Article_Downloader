@@ -24,8 +24,12 @@ UNPAYWALL_API_BASE = "https://api.unpaywall.org/v2"
 CRS_API_BASE = "https://api.crossref.org/works"
 DEFAULT_OUTPUT_DIR = "./article_downloaded"
 DEFAULT_REPORT_FILE = "download_failed_report.html"
+DEFAULT_TMP_REPORT_SUFFIX = ".tmp_before_browser_retry.html"
 DEFAULT_PROGRESS_EVERY = 25
 DEFAULT_MIN_PUBYEAR = 2010
+DEFAULT_BROWSER_PROFILE_DIR = "./.browser_profile"
+DEFAULT_BROWSER_TIMEOUT_S = 25.0
+DEFAULT_BROWSER_MAX_PDF_LINKS = 12
 
 
 @dataclass
@@ -383,6 +387,367 @@ def download_pdf(
         return False, f"{type(ex).__name__}: {ex}"
 
 
+def _default_temp_report_path(report_path: str) -> str:
+    root, ext = os.path.splitext(report_path)
+    if not ext:
+        ext = ".html"
+    return f"{root}{DEFAULT_TMP_REPORT_SUFFIX}"
+
+
+def _dedupe_urls(urls: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in urls:
+        uu = (u or "").strip()
+        if not uu or uu in seen:
+            continue
+        seen.add(uu)
+        out.append(uu)
+    return out
+
+
+def _is_pdf_like_content(content_type: str | None, first_bytes: bytes) -> bool:
+    ct = (content_type or "").lower()
+    if "application/pdf" in ct or "pdf" in ct:
+        return True
+    return first_bytes.startswith(b"%PDF-")
+
+
+def _save_pdf_bytes(save_path: str, body: bytes, *, content_type: str | None = None) -> tuple[bool, str | None]:
+    if not body:
+        return False, "Empty response body"
+    if not _is_pdf_like_content(content_type, body[:8]):
+        return False, f"Not a PDF (Content-Type={content_type})"
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+    with open(save_path, "wb") as f:
+        f.write(body)
+    return True, None
+
+
+def _pick_landing_page_url(doi: str | None, unpaywall_json: dict[str, Any] | None) -> str | None:
+    if not doi:
+        return None
+    data = unpaywall_json or {}
+    best = data.get("best_oa_location") if isinstance(data, dict) else {}
+    if not isinstance(best, dict):
+        best = {}
+    for cand in [
+        best.get("url"),
+        best.get("url_for_landing_page"),
+        data.get("doi_url") if isinstance(data, dict) else None,
+        _doi_url(doi),
+        _unpaywall_landing_page(doi),
+    ]:
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return None
+
+
+def _browser_header_value(resp: Any, key: str) -> str | None:
+    try:
+        v = resp.header_value(key)  # playwright Response
+        if isinstance(v, str):
+            return v
+    except Exception:
+        pass
+    try:
+        h = resp.headers  # playwright APIResponse dict
+        if isinstance(h, dict):
+            for hk, hv in h.items():
+                if str(hk).lower() == key.lower():
+                    return str(hv)
+    except Exception:
+        pass
+    return None
+
+
+def _save_pdf_from_playwright_response(resp: Any, save_path: str) -> tuple[bool, str | None]:
+    try:
+        body = resp.body()
+    except Exception as ex:
+        return False, f"Failed to read browser response body: {type(ex).__name__}: {ex}"
+    ct = _browser_header_value(resp, "content-type")
+    return _save_pdf_bytes(save_path, body, content_type=ct)
+
+
+def _collect_pdf_like_links_from_page(page: Any, *, max_links: int) -> list[str]:
+    try:
+        links = page.evaluate(
+            """(limit) => {
+              const out = [];
+              const push = (v) => {
+                if (!v || typeof v !== 'string') return;
+                const u = v.trim();
+                if (!u) return;
+                if (!out.includes(u)) out.push(u);
+              };
+              for (const a of document.querySelectorAll('a[href]')) {
+                const href = a.href || '';
+                const raw = (a.getAttribute('href') || '').toLowerCase();
+                const text = (a.textContent || '').toLowerCase();
+                const dl = a.hasAttribute('download');
+                const hit =
+                  href.toLowerCase().includes('.pdf') ||
+                  raw.includes('.pdf') ||
+                  raw.includes('article-pdf') ||
+                  raw.includes('pdf') ||
+                  text.includes('pdf') ||
+                  dl;
+                if (hit) push(href);
+                if (out.length >= limit) break;
+              }
+              return out;
+            }""",
+            max_links,
+        )
+        if isinstance(links, list):
+            out = [str(x).strip() for x in links if isinstance(x, str) and x.strip()]
+            return _dedupe_urls(out)[:max_links]
+    except Exception:
+        pass
+    return []
+
+
+def _try_accept_cookies(page: Any, *, verbose: bool = False) -> None:
+    selectors = [
+        "#onetrust-accept-btn-handler",
+        "button:has-text('Accept All')",
+        "button:has-text('Accept all')",
+        "button:has-text('I agree')",
+        "button:has-text('I Agree')",
+        "button:has-text('동의')",
+        "button:has-text('허용')",
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                loc.first.click(timeout=1500)
+                page.wait_for_timeout(350)
+                if verbose:
+                    print(f"[Browser] 쿠키 배너 처리: {sel}", flush=True)
+        except Exception:
+            continue
+
+
+def _needs_human_verification(page: Any) -> bool:
+    hints = [
+        "verify you are human",
+        "performing security verification",
+        "are you a robot",
+        "captcha",
+        "security check",
+        "just a moment",
+    ]
+    try:
+        title = (page.title() or "").lower()
+        if any(h in title for h in hints):
+            return True
+    except Exception:
+        pass
+    try:
+        body = (page.locator("body").inner_text(timeout=3000) or "").lower()
+        if any(h in body for h in hints):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _prompt_for_human_verification(console: Console) -> bool:
+    console.print(
+        "[yellow][브라우저 인증 필요][/yellow] 챌린지/캡차를 브라우저에서 해결한 뒤 터미널에서 Enter를 눌러주세요."
+    )
+    try:
+        input("완료 후 Enter: ")
+    except EOFError:
+        return False
+    return True
+
+
+def _try_download_with_browser_request(
+    request_ctx: Any,
+    url: str,
+    save_path: str,
+    *,
+    timeout_s: float,
+) -> tuple[bool, str | None]:
+    try:
+        resp = request_ctx.get(url, timeout=int(timeout_s * 1000), fail_on_status_code=False)
+    except Exception as ex:
+        return False, f"{type(ex).__name__}: {ex}"
+    status = getattr(resp, "status", None)
+    if status != 200:
+        return False, f"HTTP {status}"
+    return _save_pdf_from_playwright_response(resp, save_path)
+
+
+def _browser_retry_one(
+    *,
+    context: Any,
+    page: Any,
+    item: FailedItem,
+    save_path: str,
+    timeout_s: float,
+    max_pdf_links: int,
+    console: Console,
+    verbose: bool,
+) -> tuple[bool, str]:
+    errors: list[str] = []
+    request_ctx = context.request
+
+    start_urls = _dedupe_urls(
+        (item.candidate_pdf_urls or [])
+        + ([item.landing_page_url] if item.landing_page_url else [])
+        + ([_doi_url(item.doi)] if item.doi else [])
+    )
+    if not start_urls:
+        return False, "No usable URL to retry in browser."
+
+    tried_pdf_urls: set[str] = set()
+
+    for start_url in start_urls:
+        is_pdf_candidate = ".pdf" in start_url.lower() or "article-pdf" in start_url.lower()
+        if is_pdf_candidate and start_url not in tried_pdf_urls:
+            tried_pdf_urls.add(start_url)
+            ok, err = _try_download_with_browser_request(request_ctx, start_url, save_path, timeout_s=timeout_s)
+            if ok:
+                return True, ""
+            errors.append(f"{start_url} -> {err}")
+
+        nav_resp = None
+        try:
+            nav_resp = page.goto(start_url, wait_until="domcontentloaded", timeout=int(timeout_s * 1000))
+        except Exception as ex:
+            errors.append(f"{start_url} -> goto failed: {type(ex).__name__}: {ex}")
+            continue
+
+        _try_accept_cookies(page, verbose=verbose)
+        if _needs_human_verification(page):
+            if not _prompt_for_human_verification(console):
+                return False, "Human verification required, but input was not provided."
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=int(timeout_s * 1000))
+            except Exception:
+                pass
+            _try_accept_cookies(page, verbose=verbose)
+
+        if nav_resp is not None:
+            ok, err = _save_pdf_from_playwright_response(nav_resp, save_path)
+            if ok:
+                return True, ""
+
+        cur = (page.url or "").strip()
+        if cur and (".pdf" in cur.lower() or "article-pdf" in cur.lower()) and cur not in tried_pdf_urls:
+            tried_pdf_urls.add(cur)
+            ok, err = _try_download_with_browser_request(request_ctx, cur, save_path, timeout_s=timeout_s)
+            if ok:
+                return True, ""
+            errors.append(f"{cur} -> {err}")
+
+        pdf_links = _collect_pdf_like_links_from_page(page, max_links=max_pdf_links)
+        for pdf_url in pdf_links:
+            if pdf_url in tried_pdf_urls:
+                continue
+            tried_pdf_urls.add(pdf_url)
+            ok, err = _try_download_with_browser_request(request_ctx, pdf_url, save_path, timeout_s=timeout_s)
+            if ok:
+                return True, ""
+            errors.append(f"{pdf_url} -> {err}")
+
+        # Last attempt: click a visible PDF control and capture resulting URL/response.
+        try:
+            click_targets = [
+                "a:has-text('PDF')",
+                "button:has-text('PDF')",
+                "[aria-label*='PDF' i]",
+            ]
+            for sel in click_targets:
+                loc = page.locator(sel)
+                if loc.count() <= 0:
+                    continue
+                try:
+                    loc.first.click(timeout=2500)
+                except Exception:
+                    continue
+                page.wait_for_timeout(1200)
+                cur2 = (page.url or "").strip()
+                if cur2 and cur2 not in tried_pdf_urls and (".pdf" in cur2.lower() or "article-pdf" in cur2.lower()):
+                    tried_pdf_urls.add(cur2)
+                    ok, err = _try_download_with_browser_request(request_ctx, cur2, save_path, timeout_s=timeout_s)
+                    if ok:
+                        return True, ""
+                    errors.append(f"{cur2} -> {err}")
+        except Exception:
+            pass
+
+    tail = "; ".join(errors[-4:]) if errors else "Unknown browser retry failure."
+    return False, tail
+
+
+def retry_failures_with_browser(
+    failures: list[FailedItem],
+    *,
+    output_dir: str,
+    timeout_s: float,
+    profile_dir: str,
+    headless: bool,
+    max_pdf_links: int,
+    verbose: bool,
+    console: Console,
+) -> tuple[list[FailedItem], int]:
+    if not failures:
+        return [], 0
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as ex:
+        reason = f"Browser retry unavailable (playwright import failed: {type(ex).__name__}: {ex})"
+        for f in failures:
+            f.reason = f"{f.reason} | {reason}"
+        return failures, 0
+
+    os.makedirs(profile_dir, exist_ok=True)
+    remaining: list[FailedItem] = []
+    recovered = 0
+
+    with sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir=profile_dir,
+            headless=headless,
+            accept_downloads=True,
+        )
+        page = context.new_page()
+        for idx, item in enumerate(failures, start=1):
+            filename = build_pdf_filename(item.year, item.authors, item.title)
+            save_path = os.path.join(output_dir, filename)
+            if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+                recovered += 1
+                if verbose:
+                    print(f"[Browser][{idx}/{len(failures)}] 이미 존재: {save_path}", flush=True)
+                continue
+
+            if verbose:
+                print(f"[Browser][{idx}/{len(failures)}] 재시도: {item.doi or item.title}", flush=True)
+            ok, err = _browser_retry_one(
+                context=context,
+                page=page,
+                item=item,
+                save_path=save_path,
+                timeout_s=timeout_s,
+                max_pdf_links=max_pdf_links,
+                console=console,
+                verbose=verbose,
+            )
+            if ok:
+                recovered += 1
+            else:
+                item.reason = f"{item.reason} | Browser retry failed: {err}"
+                remaining.append(item)
+        context.close()
+    return remaining, recovered
+
+
 def render_failure_report_html(
     failures: list[FailedItem],
     skipped: list[SkippedItem],
@@ -408,6 +773,7 @@ def render_failure_report_html(
     for f in failures:
         doi = html.escape(f.doi or "")
         doi_link = link(_doi_url(f.doi), "doi.org") if f.doi else ""
+        landing_link = link(f.landing_page_url, "landing") if f.landing_page_url else ""
         title = html.escape(f.title)
         authors = html.escape(f.authors)
         year = html.escape(f.year)
@@ -429,6 +795,7 @@ def render_failure_report_html(
             f"<td>{doi}</td>"
             f"<td>{reason}</td>"
             f"<td>{doi_link}</td>"
+            f"<td>{landing_link}</td>"
             f"<td>{pdf_links}</td>"
             f"<td>{raw_json}</td>"
             "</tr>"
@@ -491,6 +858,7 @@ def render_failure_report_html(
         <th>DOI</th>
         <th>Reason</th>
         <th>DOI Link</th>
+        <th>Landing Page</th>
         <th>Candidate PDF URLs</th>
         <th>Raw Unpaywall JSON</th>
       </tr>
@@ -529,9 +897,15 @@ def run(
     *,
     output_dir: str,
     report_file: str,
+    temp_report_file: str | None,
     verbose: bool,
     dry_run: bool,
     min_pubyear: int,
+    browser_retry: bool,
+    browser_headless: bool,
+    browser_profile_dir: str,
+    browser_timeout_s: float,
+    browser_max_pdf_links: int,
 ) -> int:
     # Improve UX: ensure logs show up promptly even when stdout is buffered.
     try:
@@ -623,6 +997,7 @@ def run(
                             year=e.year,
                             doi=doi,
                             reason=f"Unpaywall API failed after retries: {err or 'Unknown error'}",
+                            landing_page_url=_pick_landing_page_url(doi, None),
                         )
                     )
                     progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
@@ -637,6 +1012,7 @@ def run(
                             year=e.year,
                             doi=doi,
                             reason="No OA PDF URL available in Unpaywall response.",
+                            landing_page_url=_pick_landing_page_url(doi, data),
                             candidate_pdf_urls=[],
                             unpaywall_json=data,
                         )
@@ -674,11 +1050,45 @@ def run(
                             year=e.year,
                             doi=doi,
                             reason=f"PDF download failed or not a PDF: {dl_err or 'Unknown'}",
+                            landing_page_url=_pick_landing_page_url(doi, data),
                             candidate_pdf_urls=pdf_urls,
                             unpaywall_json=data,
                         )
                     )
                 progress.update(task, completed=idx, description=f"[cyan]처리 중... ({idx}/{total})")
+
+    temp_report = temp_report_file or _default_temp_report_path(report_file)
+    render_failure_report_html(
+        failures,
+        skipped,
+        success_count=success,
+        total_count=total,
+        report_path=temp_report,
+        output_dir=output_dir,
+        dry_run=dry_run,
+        min_pubyear=min_pubyear,
+    )
+    console.print(f"[cyan][임시 리포트][/cyan] {os.path.abspath(temp_report)}")
+
+    recovered_by_browser = 0
+    if not dry_run and browser_retry and failures:
+        console.print(
+            f"[cyan][브라우저 재시도][/cyan] failures={len(failures)}, profile={os.path.abspath(browser_profile_dir)}, headless={browser_headless}"
+        )
+        failures, recovered_by_browser = retry_failures_with_browser(
+            failures,
+            output_dir=output_dir,
+            timeout_s=browser_timeout_s,
+            profile_dir=browser_profile_dir,
+            headless=browser_headless,
+            max_pdf_links=browser_max_pdf_links,
+            verbose=verbose,
+            console=console,
+        )
+        success += recovered_by_browser
+        console.print(
+            f"[cyan][브라우저 재시도 결과][/cyan] recovered={recovered_by_browser}, remaining_failures={len(failures)}"
+        )
 
     render_failure_report_html(
         failures,
@@ -701,6 +1111,8 @@ def run(
     table.add_row("[green]성공", str(success), f"{success/total*100:.1f}%" if total > 0 else "0.0%")
     table.add_row("[red]실패", str(len(failures)), f"{len(failures)/total*100:.1f}%" if total > 0 else "0.0%")
     table.add_row("[yellow]스킵", str(len(skipped)), f"{len(skipped)/total*100:.1f}%" if total > 0 else "0.0%")
+    if recovered_by_browser:
+        table.add_row("[blue]브라우저 복구", str(recovered_by_browser), f"{recovered_by_browser/total*100:.1f}%" if total > 0 else "0.0%")
     
     console.print()
     console.print(table)
@@ -731,6 +1143,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
   # 출력 폴더와 리포트 파일명 지정
   bib-dl library.bib --output ./pdfs --report failed.html
+
+  # 브라우저 재시도(기본 활성화) 비활성화
+  bib-dl library.bib --no-browser-retry
+
+  # 브라우저 재시도를 화면 표시(headed)로 실행하며 인증 상태를 프로필에 저장
+  bib-dl library.bib --browser-profile-dir ./.browser_profile
 
   # 상세 로그 출력
   bib-dl library.bib --verbose
@@ -765,6 +1183,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"실패 항목 HTML 리포트 파일명 (기본값: {DEFAULT_REPORT_FILE})",
     )
     p.add_argument(
+        "--temp-report",
+        default=None,
+        metavar="FILE",
+        help=(
+            "브라우저 재시도 전에 생성할 임시 실패 리포트 파일명 "
+            f"(기본값: <report>{DEFAULT_TMP_REPORT_SUFFIX})"
+        ),
+    )
+    p.add_argument(
         "--min-pubyear",
         type=int,
         default=DEFAULT_MIN_PUBYEAR,
@@ -784,6 +1211,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="실제로 PDF를 다운로드하지 않고, Open Access PDF가 사용 가능한지만 확인합니다. 리포트는 정상적으로 생성됩니다.",
     )
+    p.add_argument(
+        "--no-browser-retry",
+        action="store_true",
+        help="Unpaywall/직접 다운로드 실패 항목에 대한 브라우저 자동 재시도를 비활성화합니다.",
+    )
+    p.add_argument(
+        "--browser-headless",
+        action="store_true",
+        help="브라우저 재시도를 headless 모드로 실행합니다. 챌린지 수동 해결이 필요하면 기본값(headed) 사용을 권장합니다.",
+    )
+    p.add_argument(
+        "--browser-profile-dir",
+        default=DEFAULT_BROWSER_PROFILE_DIR,
+        metavar="DIR",
+        help=f"브라우저 세션(쿠키/인증 상태) 저장 경로 (기본값: {DEFAULT_BROWSER_PROFILE_DIR})",
+    )
+    p.add_argument(
+        "--browser-timeout",
+        type=float,
+        default=DEFAULT_BROWSER_TIMEOUT_S,
+        metavar="SECONDS",
+        help=f"브라우저 페이지 로드/요청 타임아웃(초) (기본값: {DEFAULT_BROWSER_TIMEOUT_S})",
+    )
+    p.add_argument(
+        "--browser-max-pdf-links",
+        type=int,
+        default=DEFAULT_BROWSER_MAX_PDF_LINKS,
+        metavar="N",
+        help=f"페이지당 PDF 후보 링크 최대 탐색 개수 (기본값: {DEFAULT_BROWSER_MAX_PDF_LINKS})",
+    )
     return p
 
 
@@ -793,9 +1250,15 @@ def main() -> int:
         args.bibfile,
         output_dir=args.output,
         report_file=args.report,
+        temp_report_file=args.temp_report,
         verbose=args.verbose,
         dry_run=args.dry_run,
         min_pubyear=args.min_pubyear,
+        browser_retry=not args.no_browser_retry,
+        browser_headless=args.browser_headless,
+        browser_profile_dir=args.browser_profile_dir,
+        browser_timeout_s=args.browser_timeout,
+        browser_max_pdf_links=max(1, args.browser_max_pdf_links),
     )
 
 

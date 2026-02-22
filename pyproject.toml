@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "bibtexparser>=1.4.1",
+    "playwright>=1.51.0",
     "requests>=2.32.3",
     "rich>=13.0.0",
 ]
